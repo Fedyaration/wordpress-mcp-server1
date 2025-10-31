@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
 """
 WordPress MCP SSE Server for OpenAI and ChatGPT
-Allows ChatGPT to manage WordPress posts through MCP protocol
+Allows ChatGPT to create, update, get, and delete WordPress posts via MCP protocol
 """
 
 import asyncio
 import json
 import logging
-import os
 from contextlib import asynccontextmanager
-from typing import Any, Dict, Optional
+from typing import Optional, Dict, Any, List
 
 import httpx
 import uvicorn
@@ -17,40 +16,45 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sse_starlette.sse import EventSourceResponse
+from mcp.server import Server
+from mcp.types import Tool, TextContent
 
-# Configure logging
+# ==========================================
+# CONFIGURATION
+# ==========================================
+# ВАЖНО: Измените эти настройки на ваши!
+WORDPRESS_URL = "https://your-wordpress-site.com/"
+WORDPRESS_USERNAME = "your-username"
+WORDPRESS_PASSWORD = "your-password"  # Используйте Application Password!
+
+# Настройки сервера
+SERVER_NAME = "WordPress MCP SSE Server"
+SERVER_VERSION = "1.0.0"
+MCP_PROTOCOL_VERSION = "2024-11-05"
+
+# ==========================================
+# LOGGING
+# ==========================================
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
 )
 logger = logging.getLogger(__name__)
 
-# ===========================================
-# CONFIGURATION
-# ===========================================
-WORDPRESS_URL = os.getenv("WORDPRESS_URL", "https://your-wordpress-site.com/")
-WORDPRESS_USERNAME = os.getenv("WORDPRESS_USERNAME", "your-username")
-WORDPRESS_PASSWORD = os.getenv("WORDPRESS_PASSWORD", "your-password")
-
-# Ensure URL ends with /
-if not WORDPRESS_URL.endswith('/'):
-    WORDPRESS_URL += '/'
-
-
-# ===========================================
-# WordPress MCP Client
-# ===========================================
+# ==========================================
+# WORDPRESS MCP CLIENT
+# ==========================================
 class WordPressMCP:
-    """WordPress client for MCP operations"""
+    """WordPress REST API клиент для MCP сервера"""
     
-    def __init__(self):
-        """Initialize WordPress client with authentication"""
-        self.base_url = WORDPRESS_URL
-        self.auth = (WORDPRESS_USERNAME, WORDPRESS_PASSWORD)
+    def __init__(self, url: str, username: str, password: str):
+        self.base_url = url.rstrip('/')
+        self.api_url = f"{self.base_url}/wp-json/wp/v2"
+        self.auth = (username, password)
         self.client = httpx.AsyncClient(
-            timeout=30.0,
             auth=self.auth,
-            headers={"Content-Type": "application/json"}
+            timeout=30.0,
+            headers={'Content-Type': 'application/json'}
         )
         logger.info(f"WordPress MCP client initialized for {self.base_url}")
     
@@ -62,21 +66,20 @@ class WordPressMCP:
         status: str = "publish"
     ) -> Dict[str, Any]:
         """
-        Create a new WordPress post
+        Создать новый WordPress пост
         
         Args:
-            title: Post title
-            content: Post content (HTML)
-            excerpt: Post excerpt
-            status: Post status (publish, draft, private)
+            title: Заголовок поста
+            content: Содержимое поста (HTML)
+            excerpt: Краткое описание
+            status: Статус поста (publish, draft, private)
         
         Returns:
-            Dict with success, post_id, url, message
+            Dict с результатом операции
         """
         try:
-            logger.info(f"Creating WordPress post: {title}")
+            logger.info(f"Creating WordPress post: {title[:50]}...")
             
-            endpoint = f"{self.base_url}wp-json/wp/v2/posts"
             data = {
                 "title": title,
                 "content": content,
@@ -84,39 +87,40 @@ class WordPressMCP:
                 "status": status
             }
             
-            response = await self.client.post(endpoint, json=data)
+            response = await self.client.post(
+                f"{self.api_url}/posts",
+                json=data
+            )
             response.raise_for_status()
             
             post_data = response.json()
-            post_id = post_data.get("id")
-            post_url = post_data.get("link", "")
+            post_id = post_data.get('id')
+            post_url = post_data.get('link')
             
-            logger.info(f"Post created successfully: ID={post_id}")
+            logger.info(f"✅ Post created successfully: ID {post_id}")
             
             return {
                 "success": True,
                 "post_id": post_id,
                 "url": post_url,
-                "message": f"Post '{title}' created successfully with ID {post_id}"
+                "message": f"Post '{title}' created successfully!",
+                "status": status
             }
             
         except httpx.HTTPStatusError as e:
-            error_msg = f"HTTP error creating post: {e.response.status_code} - {e.response.text}"
-            logger.error(error_msg)
+            error_msg = f"HTTP error: {e.response.status_code} - {e.response.text}"
+            logger.error(f"❌ Failed to create post: {error_msg}")
             return {
                 "success": False,
-                "post_id": None,
-                "url": "",
-                "message": error_msg
+                "message": error_msg,
+                "error": str(e)
             }
         except Exception as e:
-            error_msg = f"Error creating post: {str(e)}"
-            logger.error(error_msg)
+            logger.error(f"❌ Unexpected error creating post: {str(e)}")
             return {
                 "success": False,
-                "post_id": None,
-                "url": "",
-                "message": error_msg
+                "message": f"Failed to create post: {str(e)}",
+                "error": str(e)
             }
     
     async def update_post(
@@ -127,23 +131,21 @@ class WordPressMCP:
         excerpt: Optional[str] = None
     ) -> Dict[str, Any]:
         """
-        Update an existing WordPress post
+        Обновить существующий WordPress пост
         
         Args:
-            post_id: Post ID to update
-            title: New post title (optional)
-            content: New post content (optional)
-            excerpt: New post excerpt (optional)
+            post_id: ID поста для обновления
+            title: Новый заголовок (опционально)
+            content: Новое содержимое (опционально)
+            excerpt: Новое описание (опционально)
         
         Returns:
-            Dict with success, post_id, url, message
+            Dict с результатом операции
         """
         try:
-            logger.info(f"Updating WordPress post: {post_id}")
+            logger.info(f"Updating WordPress post ID: {post_id}")
             
-            endpoint = f"{self.base_url}wp-json/wp/v2/posts/{post_id}"
             data = {}
-            
             if title is not None:
                 data["title"] = title
             if content is not None:
@@ -154,43 +156,42 @@ class WordPressMCP:
             if not data:
                 return {
                     "success": False,
-                    "post_id": post_id,
-                    "url": "",
-                    "message": "No update data provided"
+                    "message": "No fields provided for update"
                 }
             
-            response = await self.client.post(endpoint, json=data)
+            response = await self.client.post(
+                f"{self.api_url}/posts/{post_id}",
+                json=data
+            )
             response.raise_for_status()
             
             post_data = response.json()
-            post_url = post_data.get("link", "")
+            post_url = post_data.get('link')
             
-            logger.info(f"Post updated successfully: ID={post_id}")
+            logger.info(f"✅ Post {post_id} updated successfully")
             
             return {
                 "success": True,
                 "post_id": post_id,
                 "url": post_url,
-                "message": f"Post {post_id} updated successfully"
+                "message": f"Post {post_id} updated successfully!",
+                "updated_fields": list(data.keys())
             }
             
         except httpx.HTTPStatusError as e:
-            error_msg = f"HTTP error updating post: {e.response.status_code} - {e.response.text}"
-            logger.error(error_msg)
+            error_msg = f"HTTP error: {e.response.status_code} - {e.response.text}"
+            logger.error(f"❌ Failed to update post {post_id}: {error_msg}")
             return {
                 "success": False,
-                "post_id": post_id,
-                "url": "",
-                "message": error_msg
+                "message": error_msg,
+                "error": str(e)
             }
         except Exception as e:
-            error_msg = f"Error updating post: {str(e)}"
-            logger.error(error_msg)
+            logger.error(f"❌ Unexpected error updating post {post_id}: {str(e)}")
             return {
                 "success": False,
-                "post_id": post_id,
-                "url": "",
-                "message": error_msg
+                "message": f"Failed to update post: {str(e)}",
+                "error": str(e)
             }
     
     async def get_posts(
@@ -199,255 +200,310 @@ class WordPressMCP:
         page: int = 1
     ) -> Dict[str, Any]:
         """
-        Get list of WordPress posts
+        Получить список WordPress постов
         
         Args:
-            per_page: Number of posts per page (1-100)
-            page: Page number
+            per_page: Количество постов на страницу (1-100)
+            page: Номер страницы
         
         Returns:
-            Dict with success, posts, count, message
+            Dict со списком постов
         """
         try:
-            logger.info(f"Getting WordPress posts: per_page={per_page}, page={page}")
+            logger.info(f"Getting WordPress posts: page {page}, per_page {per_page}")
             
-            # Clamp per_page to valid range
-            per_page = max(1, min(100, per_page))
-            
-            endpoint = f"{self.base_url}wp-json/wp/v2/posts"
             params = {
-                "per_page": per_page,
-                "page": page
+                "per_page": min(max(per_page, 1), 100),
+                "page": max(page, 1)
             }
             
-            response = await self.client.get(endpoint, params=params)
+            response = await self.client.get(
+                f"{self.api_url}/posts",
+                params=params
+            )
             response.raise_for_status()
             
             posts_data = response.json()
             
-            # Extract relevant post information
+            # Формируем упрощённый список постов
             posts = []
             for post in posts_data:
                 posts.append({
-                    "id": post.get("id"),
-                    "title": post.get("title", {}).get("rendered", ""),
-                    "url": post.get("link", ""),
-                    "status": post.get("status", ""),
-                    "date": post.get("date", ""),
-                    "excerpt": post.get("excerpt", {}).get("rendered", "")
+                    "id": post.get('id'),
+                    "title": post.get('title', {}).get('rendered', ''),
+                    "url": post.get('link'),
+                    "status": post.get('status'),
+                    "date": post.get('date'),
+                    "excerpt": post.get('excerpt', {}).get('rendered', '')[:200]
                 })
             
-            logger.info(f"Retrieved {len(posts)} posts")
+            logger.info(f"✅ Retrieved {len(posts)} posts")
             
             return {
                 "success": True,
                 "posts": posts,
                 "count": len(posts),
+                "page": page,
+                "per_page": per_page,
                 "message": f"Retrieved {len(posts)} posts"
             }
             
         except httpx.HTTPStatusError as e:
-            error_msg = f"HTTP error getting posts: {e.response.status_code} - {e.response.text}"
-            logger.error(error_msg)
+            error_msg = f"HTTP error: {e.response.status_code} - {e.response.text}"
+            logger.error(f"❌ Failed to get posts: {error_msg}")
             return {
                 "success": False,
-                "posts": [],
-                "count": 0,
-                "message": error_msg
+                "message": error_msg,
+                "error": str(e)
             }
         except Exception as e:
-            error_msg = f"Error getting posts: {str(e)}"
-            logger.error(error_msg)
+            logger.error(f"❌ Unexpected error getting posts: {str(e)}")
             return {
                 "success": False,
-                "posts": [],
-                "count": 0,
-                "message": error_msg
+                "message": f"Failed to get posts: {str(e)}",
+                "error": str(e)
             }
     
     async def delete_post(self, post_id: int) -> Dict[str, Any]:
         """
-        Delete a WordPress post
+        Удалить WordPress пост
         
         Args:
-            post_id: Post ID to delete
+            post_id: ID поста для удаления
         
         Returns:
-            Dict with success, post_id, message
+            Dict с результатом операции
         """
         try:
-            logger.info(f"Deleting WordPress post: {post_id}")
+            logger.info(f"Deleting WordPress post ID: {post_id}")
             
-            endpoint = f"{self.base_url}wp-json/wp/v2/posts/{post_id}"
-            
-            response = await self.client.delete(endpoint)
+            response = await self.client.delete(
+                f"{self.api_url}/posts/{post_id}",
+                params={"force": True}  # Полное удаление, а не в корзину
+            )
             response.raise_for_status()
             
-            logger.info(f"Post deleted successfully: ID={post_id}")
+            logger.info(f"✅ Post {post_id} deleted successfully")
             
             return {
                 "success": True,
                 "post_id": post_id,
-                "message": f"Post {post_id} deleted successfully"
+                "message": f"Post {post_id} deleted successfully!"
             }
             
         except httpx.HTTPStatusError as e:
-            error_msg = f"HTTP error deleting post: {e.response.status_code} - {e.response.text}"
-            logger.error(error_msg)
+            error_msg = f"HTTP error: {e.response.status_code} - {e.response.text}"
+            logger.error(f"❌ Failed to delete post {post_id}: {error_msg}")
             return {
                 "success": False,
-                "post_id": post_id,
-                "message": error_msg
+                "message": error_msg,
+                "error": str(e)
             }
         except Exception as e:
-            error_msg = f"Error deleting post: {str(e)}"
-            logger.error(error_msg)
+            logger.error(f"❌ Unexpected error deleting post {post_id}: {str(e)}")
             return {
                 "success": False,
-                "post_id": post_id,
-                "message": error_msg
+                "message": f"Failed to delete post: {str(e)}",
+                "error": str(e)
             }
     
     async def close(self):
-        """Close the HTTP client"""
+        """Закрыть HTTP клиент"""
         await self.client.aclose()
-        logger.info("WordPress client closed")
+        logger.info("WordPress MCP client closed")
 
-
-# ===========================================
-# Global WordPress client
-# ===========================================
+# ==========================================
+# GLOBAL INSTANCES
+# ==========================================
 wp_client: Optional[WordPressMCP] = None
+mcp_server = Server(SERVER_NAME)
 
-
-# ===========================================
-# MCP Tools Definition
-# ===========================================
-MCP_TOOLS = [
-    {
-        "name": "create_post",
-        "description": "Create a new WordPress post on your site",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "title": {
-                    "type": "string",
-                    "description": "Post title"
+# ==========================================
+# MCP SERVER SETUP
+# ==========================================
+@mcp_server.list_tools()
+async def list_tools() -> List[Tool]:
+    """Список доступных MCP инструментов"""
+    return [
+        Tool(
+            name="create_post",
+            description="Create a new WordPress post on your site",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "title": {
+                        "type": "string",
+                        "description": "Post title"
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Post content in HTML format"
+                    },
+                    "excerpt": {
+                        "type": "string",
+                        "description": "Post excerpt/summary (optional)",
+                        "default": ""
+                    },
+                    "status": {
+                        "type": "string",
+                        "enum": ["publish", "draft", "private"],
+                        "description": "Post status",
+                        "default": "publish"
+                    }
                 },
-                "content": {
-                    "type": "string",
-                    "description": "Post content in HTML format"
+                "required": ["title", "content"]
+            }
+        ),
+        Tool(
+            name="update_post",
+            description="Update an existing WordPress post",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "post_id": {
+                        "type": "integer",
+                        "description": "ID of the post to update"
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "New post title (optional)"
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "New post content in HTML (optional)"
+                    },
+                    "excerpt": {
+                        "type": "string",
+                        "description": "New post excerpt (optional)"
+                    }
                 },
-                "excerpt": {
-                    "type": "string",
-                    "description": "Post excerpt",
-                    "default": ""
-                },
-                "status": {
-                    "type": "string",
-                    "enum": ["publish", "draft", "private"],
-                    "description": "Post status",
-                    "default": "publish"
-                }
-            },
-            "required": ["title", "content"]
-        }
-    },
-    {
-        "name": "update_post",
-        "description": "Update an existing WordPress post",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "post_id": {
-                    "type": "integer",
-                    "description": "Post ID to update"
-                },
-                "title": {
-                    "type": "string",
-                    "description": "New post title (optional)"
-                },
-                "content": {
-                    "type": "string",
-                    "description": "New post content in HTML (optional)"
-                },
-                "excerpt": {
-                    "type": "string",
-                    "description": "New post excerpt (optional)"
-                }
-            },
-            "required": ["post_id"]
-        }
-    },
-    {
-        "name": "get_posts",
-        "description": "Get list of WordPress posts",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "per_page": {
-                    "type": "integer",
-                    "description": "Number of posts per page (1-100)",
-                    "default": 10,
-                    "minimum": 1,
-                    "maximum": 100
-                },
-                "page": {
-                    "type": "integer",
-                    "description": "Page number",
-                    "default": 1,
-                    "minimum": 1
+                "required": ["post_id"]
+            }
+        ),
+        Tool(
+            name="get_posts",
+            description="Get a list of WordPress posts from your site",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "per_page": {
+                        "type": "integer",
+                        "description": "Number of posts to retrieve (1-100)",
+                        "minimum": 1,
+                        "maximum": 100,
+                        "default": 10
+                    },
+                    "page": {
+                        "type": "integer",
+                        "description": "Page number",
+                        "minimum": 1,
+                        "default": 1
+                    }
                 }
             }
-        }
-    },
-    {
-        "name": "delete_post",
-        "description": "Delete a WordPress post",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "post_id": {
-                    "type": "integer",
-                    "description": "Post ID to delete"
-                }
-            },
-            "required": ["post_id"]
-        }
-    }
-]
+        ),
+        Tool(
+            name="delete_post",
+            description="Delete a WordPress post permanently",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "post_id": {
+                        "type": "integer",
+                        "description": "ID of the post to delete"
+                    }
+                },
+                "required": ["post_id"]
+            }
+        )
+    ]
 
+@mcp_server.call_tool()
+async def call_tool(name: str, arguments: Dict[str, Any]) -> List[TextContent]:
+    """Обработка вызова MCP инструмента"""
+    logger.info(f"Tool called: {name} with args: {arguments}")
+    
+    if wp_client is None:
+        error_result = {
+            "success": False,
+            "message": "WordPress client not initialized"
+        }
+        return [TextContent(type="text", text=json.dumps(error_result, indent=2))]
+    
+    result = None
+    
+    try:
+        if name == "create_post":
+            result = await wp_client.create_post(
+                title=arguments["title"],
+                content=arguments["content"],
+                excerpt=arguments.get("excerpt", ""),
+                status=arguments.get("status", "publish")
+            )
+        
+        elif name == "update_post":
+            result = await wp_client.update_post(
+                post_id=arguments["post_id"],
+                title=arguments.get("title"),
+                content=arguments.get("content"),
+                excerpt=arguments.get("excerpt")
+            )
+        
+        elif name == "get_posts":
+            result = await wp_client.get_posts(
+                per_page=arguments.get("per_page", 10),
+                page=arguments.get("page", 1)
+            )
+        
+        elif name == "delete_post":
+            result = await wp_client.delete_post(
+                post_id=arguments["post_id"]
+            )
+        
+        else:
+            result = {
+                "success": False,
+                "message": f"Unknown tool: {name}"
+            }
+        
+        return [TextContent(type="text", text=json.dumps(result, indent=2))]
+    
+    except Exception as e:
+        logger.error(f"Error executing tool {name}: {str(e)}")
+        error_result = {
+            "success": False,
+            "message": f"Error executing {name}: {str(e)}"
+        }
+        return [TextContent(type="text", text=json.dumps(error_result, indent=2))]
 
-# ===========================================
-# FastAPI Application
-# ===========================================
+# ==========================================
+# FASTAPI APPLICATION
+# ==========================================
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Lifespan context manager for FastAPI app"""
+    """Lifecycle manager для FastAPI приложения"""
     global wp_client
     
     # Startup
-    logger.info("Starting WordPress MCP SSE Server...")
-    wp_client = WordPressMCP()
-    logger.info("WordPress client initialized")
+    logger.info("🚀 Starting WordPress MCP SSE Server...")
+    wp_client = WordPressMCP(WORDPRESS_URL, WORDPRESS_USERNAME, WORDPRESS_PASSWORD)
+    logger.info(f"✅ Server started on http://0.0.0.0:8000")
     
     yield
     
     # Shutdown
-    logger.info("Shutting down WordPress MCP SSE Server...")
+    logger.info("⏹️  Shutting down WordPress MCP SSE Server...")
     if wp_client:
         await wp_client.close()
-    logger.info("Server shutdown complete")
-
+    logger.info("✅ Server stopped")
 
 app = FastAPI(
-    title="WordPress MCP SSE Server",
-    description="MCP Server for WordPress management via OpenAI/ChatGPT",
-    version="1.0.0",
+    title=SERVER_NAME,
+    version=SERVER_VERSION,
     lifespan=lifespan
 )
 
-# Add CORS middleware
+# CORS middleware
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -456,69 +512,79 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-
-# ===========================================
-# Endpoints
-# ===========================================
+# ==========================================
+# ENDPOINTS
+# ==========================================
 
 @app.get("/")
 async def root():
-    """Server information endpoint"""
+    """Информация о сервере"""
+    tools = await list_tools()
     return {
-        "name": "WordPress MCP SSE Server",
-        "version": "1.0.0",
+        "name": SERVER_NAME,
+        "version": SERVER_VERSION,
         "protocol": "MCP over SSE",
+        "wordpress_url": WORDPRESS_URL,
         "endpoints": {
+            "info": "/",
             "health": "/health",
             "sse": "/sse",
             "mcp": "/mcp"
         },
-        "tools": [tool["name"] for tool in MCP_TOOLS],
-        "wordpress_url": WORDPRESS_URL
+        "tools": [
+            {
+                "name": tool.name,
+                "description": tool.description
+            }
+            for tool in tools
+        ]
     }
 
-
 @app.get("/health")
-async def health():
+async def health_check():
     """Health check endpoint"""
     return {
         "status": "healthy",
         "service": "wordpress-mcp-sse-server",
-        "wordpress_configured": bool(WORDPRESS_USERNAME != "your-username")
+        "version": SERVER_VERSION
     }
-
 
 @app.get("/sse")
 async def sse_endpoint(request: Request):
     """
-    SSE endpoint for ChatGPT/OpenAI
-    Sends endpoint URL and heartbeats
+    SSE endpoint для ChatGPT
+    Отправляет endpoint URL и heartbeat сообщения
     """
     logger.info("SSE connection established")
     
     async def event_generator():
-        # Send endpoint URL
-        mcp_url = str(request.base_url).rstrip('/') + '/mcp'
+        # Отправляем endpoint URL
+        endpoint_data = {
+            "url": "http://localhost:8000/mcp"  # ChatGPT будет использовать этот URL
+        }
         yield {
             "event": "endpoint",
-            "data": json.dumps({"url": mcp_url})
+            "data": json.dumps(endpoint_data)
         }
-        logger.info(f"Sent endpoint URL: {mcp_url}")
         
-        # Send heartbeats every 15 seconds
+        # Heartbeat цикл
         try:
             while True:
-                await asyncio.sleep(15)
+                if await request.is_disconnected():
+                    logger.info("SSE client disconnected")
+                    break
+                
+                # Отправляем heartbeat каждые 15 секунд
+                heartbeat_data = {"status": "alive"}
                 yield {
                     "event": "heartbeat",
-                    "data": json.dumps({
-                        "status": "alive",
-                        "timestamp": asyncio.get_event_loop().time()
-                    })
+                    "data": json.dumps(heartbeat_data)
                 }
-        except asyncio.CancelledError:
-            logger.info("SSE connection closed")
-            raise
+                
+                await asyncio.sleep(15)
+        
+        except Exception as e:
+            logger.error(f"SSE error: {str(e)}")
     
     return EventSourceResponse(
         event_generator(),
@@ -528,102 +594,74 @@ async def sse_endpoint(request: Request):
         }
     )
 
-
 @app.post("/mcp")
 async def mcp_endpoint(request: Request):
     """
     MCP JSON-RPC endpoint
-    Handles initialize, tools/list, and tools/call methods
+    Обрабатывает все MCP запросы от ChatGPT
     """
     try:
         body = await request.json()
-        logger.info(f"MCP request: method={body.get('method')}, id={body.get('id')}")
+        logger.info(f"MCP request: {body.get('method')}")
         
         method = body.get("method")
-        request_id = body.get("id", 1)
         params = body.get("params", {})
+        request_id = body.get("id", 1)
         
-        # Handle initialize
+        # Initialize
         if method == "initialize":
             response = {
                 "jsonrpc": "2.0",
                 "id": request_id,
                 "result": {
-                    "protocolVersion": "2024-11-05",
+                    "protocolVersion": MCP_PROTOCOL_VERSION,
                     "capabilities": {
                         "tools": {}
                     },
                     "serverInfo": {
-                        "name": "wordpress-mcp-server",
-                        "version": "1.0.0"
+                        "name": SERVER_NAME,
+                        "version": SERVER_VERSION
                     }
                 }
             }
-            logger.info("Initialized MCP connection")
             return JSONResponse(content=response)
         
-        # Handle tools/list
+        # List tools
         elif method == "tools/list":
+            tools = await list_tools()
             response = {
                 "jsonrpc": "2.0",
                 "id": request_id,
                 "result": {
-                    "tools": MCP_TOOLS
+                    "tools": [
+                        {
+                            "name": tool.name,
+                            "description": tool.description,
+                            "inputSchema": tool.inputSchema
+                        }
+                        for tool in tools
+                    ]
                 }
             }
-            logger.info(f"Listed {len(MCP_TOOLS)} tools")
             return JSONResponse(content=response)
         
-        # Handle tools/call
+        # Call tool
         elif method == "tools/call":
             tool_name = params.get("name")
-            arguments = params.get("arguments", {})
+            tool_arguments = params.get("arguments", {})
             
-            logger.info(f"Calling tool: {tool_name} with args: {arguments}")
+            result = await call_tool(tool_name, tool_arguments)
             
-            # Call the appropriate WordPress method
-            result = None
-            if tool_name == "create_post":
-                result = await wp_client.create_post(
-                    title=arguments.get("title"),
-                    content=arguments.get("content"),
-                    excerpt=arguments.get("excerpt", ""),
-                    status=arguments.get("status", "publish")
-                )
-            elif tool_name == "update_post":
-                result = await wp_client.update_post(
-                    post_id=arguments.get("post_id"),
-                    title=arguments.get("title"),
-                    content=arguments.get("content"),
-                    excerpt=arguments.get("excerpt")
-                )
-            elif tool_name == "get_posts":
-                result = await wp_client.get_posts(
-                    per_page=arguments.get("per_page", 10),
-                    page=arguments.get("page", 1)
-                )
-            elif tool_name == "delete_post":
-                result = await wp_client.delete_post(
-                    post_id=arguments.get("post_id")
-                )
-            else:
-                result = {
-                    "success": False,
-                    "message": f"Unknown tool: {tool_name}"
-                }
-            
-            logger.info(f"Tool execution result: success={result.get('success')}")
-            
-            # Format response
             response = {
                 "jsonrpc": "2.0",
                 "id": request_id,
                 "result": {
                     "content": [
                         {
-                            "type": "text",
-                            "text": json.dumps(result, indent=2)
+                            "type": content.type,
+                            "text": content.text
                         }
+                        for content in result
                     ]
                 }
             }
@@ -639,11 +677,10 @@ async def mcp_endpoint(request: Request):
                     "message": f"Method not found: {method}"
                 }
             }
-            logger.warning(f"Unknown method: {method}")
             return JSONResponse(content=response, status_code=400)
     
     except Exception as e:
-        logger.error(f"Error processing MCP request: {str(e)}", exc_info=True)
+        logger.error(f"MCP endpoint error: {str(e)}")
         response = {
             "jsonrpc": "2.0",
             "id": body.get("id", 1) if 'body' in locals() else 1,
@@ -654,17 +691,15 @@ async def mcp_endpoint(request: Request):
         }
         return JSONResponse(content=response, status_code=500)
 
-
-# ===========================================
-# Main
-# ===========================================
+# ==========================================
+# MAIN
+# ==========================================
 if __name__ == "__main__":
-    logger.info("=" * 60)
-    logger.info("WordPress MCP SSE Server")
-    logger.info("=" * 60)
-    logger.info(f"WordPress URL: {WORDPRESS_URL}")
-    logger.info(f"Server starting on http://0.0.0.0:8000")
-    logger.info("=" * 60)
+    logger.info("=" * 50)
+    logger.info(f"🚀 Starting {SERVER_NAME} v{SERVER_VERSION}")
+    logger.info(f"📍 WordPress URL: {WORDPRESS_URL}")
+    logger.info(f"🔧 MCP Protocol: {MCP_PROTOCOL_VERSION}")
+    logger.info("=" * 50)
     
     uvicorn.run(
         app,
